@@ -1,13 +1,18 @@
 //! A barebones container runtime.
 //!
 //! Usage (on Linux, as root):
-//!     rustainer run <rootfs> <command> [args...]
+//!     rustainer list images                        list the base images
+//!     rustainer run <image> <command> [args...]    run a command in a container
 //!
-//! What it does:
-//!   1. Creates a cgroup that limits memory, CPU and the number of processes.
-//!   2. Starts <command> in new PID, mount, UTS (hostname) and IPC namespaces.
-//!   3. Moves it into the cgroup, pivot_roots into <rootfs> and mounts a fresh /proc.
-//!   4. Waits for it to exit, then deletes the cgroup.
+//! Images live in /var/lib/rustainer/images/<name>, one extracted rootfs per folder.
+//!
+//! What `run` does:
+//!   1. Stacks a throwaway writable layer over the image with overlayfs.
+//!   2. Creates a cgroup that limits memory, CPU and the number of processes.
+//!   3. Starts <command> in new PID, mount, UTS (hostname) and IPC namespaces.
+//!   4. Moves it into the cgroup, pivot_roots into the overlay and mounts a fresh /proc.
+//!   5. On exit, deletes the cgroup and discards the writable layer, so the run leaves
+//!      no trace and the image itself never changes.
 
 use std::env;
 use std::fs;
@@ -31,33 +36,114 @@ const PIDS_MAX: &str = "20"; // pids.max: fork() fails past 20 processes
 const HOSTNAME: &str = "container";
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+// Base images (each a folder holding an extracted rootfs) and per-run scratch space.
+const IMAGES_DIR: &str = "/var/lib/rustainer/images";
+const RUN_DIR: &str = "/var/lib/rustainer/run";
+
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 4 || args[1] != "run" {
-        eprintln!("usage: {} run <rootfs> <command> [args...]", args[0]);
-        process::exit(2);
-    }
-    if !Uid::effective().is_root() {
-        eprintln!("error: must run as root (namespaces and cgroups need it)");
-        process::exit(1);
-    }
+    let subcommand = args.get(1).map(String::as_str);
+    let object = args.get(2).map(String::as_str);
 
-    match run(Path::new(&args[2]), &args[3], &args[4..]) {
-        Ok(code) => process::exit(code),
-        Err(e) => {
-            eprintln!("error: {e}");
-            process::exit(1);
+    match (subcommand, object) {
+        (Some("list"), Some("images")) => exit_on_error(list_images()),
+
+        (Some("run"), Some(image)) if args.len() >= 4 => {
+            if !Uid::effective().is_root() {
+                eprintln!("error: must run as root (namespaces and cgroups need it)");
+                process::exit(1);
+            }
+            match run(image, &args[3], &args[4..]) {
+                Ok(code) => process::exit(code),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+
+        _ => {
+            eprintln!("usage:");
+            eprintln!("  {0} list images", args[0]);
+            eprintln!("  {0} run <image> <command> [args...]", args[0]);
+            process::exit(2);
         }
     }
 }
 
-/// Runs `cmd` in a container and returns its exit code, the way a shell reports it.
-fn run(rootfs: &Path, cmd: &str, args: &[String]) -> io::Result<i32> {
-    let rootfs = fs::canonicalize(rootfs).map_err(|e| context(e, "rootfs"))?;
-    let cgroup = create_cgroup()?;
+fn exit_on_error(result: io::Result<()>) {
+    if let Err(e) = result {
+        eprintln!("error: {e}");
+        process::exit(1);
+    }
+}
 
-    let result = start_container(&rootfs, &cgroup, cmd, args);
+/// Prints the base images available to run: the subdirectories of IMAGES_DIR.
+fn list_images() -> io::Result<()> {
+    let mut names: Vec<String> = match fs::read_dir(IMAGES_DIR) {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(context(e, IMAGES_DIR)),
+    };
+
+    if names.is_empty() {
+        eprintln!("no images yet");
+        eprintln!("add one by extracting a rootfs tarball into {IMAGES_DIR}/<name>/");
+        return Ok(());
+    }
+    names.sort();
+    for name in names {
+        println!("{name}");
+    }
+    Ok(())
+}
+
+/// The filesystem layers for one container run.
+#[derive(Clone)]
+struct Overlay {
+    lower: PathBuf,  // the base image: read-only, shared between runs, never modified
+    upper: PathBuf,  // this run's writable layer; every write lands here (copy-on-write)
+    work: PathBuf,   // overlayfs's own scratch area (must be on the same fs as `upper`)
+    merged: PathBuf, // the combined view the container uses as its root
+}
+
+/// Runs `cmd` in a container built from the named image, returning its exit code the way
+/// a shell reports it. A fresh writable layer is stacked over the image and discarded when
+/// cmd exits, so the image never changes and nothing survives the run.
+fn run(image: &str, cmd: &str, args: &[String]) -> io::Result<i32> {
+    let lower = Path::new(IMAGES_DIR).join(image);
+    if !lower.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no such image '{image}' (try: rustainer list images)"),
+        ));
+    }
+
+    // One throwaway directory per run holds the writable layer and overlay scratch.
+    let run_dir = Path::new(RUN_DIR).join(process::id().to_string());
+    let overlay = Overlay {
+        lower: fs::canonicalize(lower).map_err(|e| context(e, "image"))?,
+        upper: run_dir.join("upper"),
+        work: run_dir.join("work"),
+        merged: run_dir.join("merged"),
+    };
+    for dir in [&overlay.upper, &overlay.work, &overlay.merged] {
+        fs::create_dir_all(dir).map_err(|e| context(e, "create run dir"))?;
+    }
+
+    let cgroup = create_cgroup()?;
+    let result = start_container(&overlay, &cgroup, cmd, args);
     remove_cgroup(&cgroup);
+
+    // Discard the writable layer and scratch; the overlay mount itself already vanished
+    // with the container's mount namespace.
+    if let Err(e) = fs::remove_dir_all(&run_dir) {
+        eprintln!("warning: could not remove {}: {e}", run_dir.display());
+    }
 
     let status = result?;
     // A process killed by a signal reports 128 + the signal number (an OOM kill is 137).
@@ -65,7 +151,7 @@ fn run(rootfs: &Path, cmd: &str, args: &[String]) -> io::Result<i32> {
 }
 
 fn start_container(
-    rootfs: &Path,
+    overlay: &Overlay,
     cgroup: &Path,
     cmd: &str,
     args: &[String],
@@ -81,12 +167,12 @@ fn start_container(
         .env("PATH", PATH)
         .env("TERM", env::var("TERM").unwrap_or_else(|_| "xterm".into()));
 
-    let rootfs = rootfs.to_path_buf();
+    let overlay = overlay.clone();
     let cgroup_procs = cgroup.join("cgroup.procs");
     // SAFETY: the closure runs in the child between fork() and exec(). That is only
     // risky in a multi-threaded program, and this one has a single thread.
     unsafe {
-        command.pre_exec(move || setup_container(&rootfs, &cgroup_procs));
+        command.pre_exec(move || setup_container(&overlay, &cgroup_procs));
     }
 
     // Ctrl-C reaches both this process and the container. Let the container decide
@@ -98,7 +184,7 @@ fn start_container(
 }
 
 /// Runs inside the new child process, just before it exec()s the user's command.
-fn setup_container(rootfs: &Path, cgroup_procs: &Path) -> io::Result<()> {
+fn setup_container(overlay: &Overlay, cgroup_procs: &Path) -> io::Result<()> {
     // Undo ignore_terminal_signals: ignored signals would stay ignored after exec().
     ignore_terminal_signals(false)?;
 
@@ -120,22 +206,17 @@ fn setup_container(rootfs: &Path, cgroup_procs: &Path) -> io::Result<()> {
     )
     .map_err(|e| context(e.into(), "make mounts private"))?;
 
-    // pivot_root requires the new root to be a mount point, so bind-mount it onto itself.
-    mount(
-        Some(rootfs),
-        rootfs,
-        None::<&str>,
-        MsFlags::MS_BIND | MsFlags::MS_REC,
-        None::<&str>,
-    )
-    .map_err(|e| context(e.into(), "bind rootfs onto itself"))?;
+    // Stack the writable layer over the image. The container's root is `merged`, the
+    // combined view; this also makes `merged` a mount point, which pivot_root requires.
+    mount_overlay(overlay)?;
+    let root = overlay.merged.as_path();
 
     // These add mounts underneath the new root, so they must happen before pivot_root
     // (and while the host's own paths are still reachable).
-    setup_dev(rootfs)?;
-    setup_dns(rootfs)?;
+    setup_dev(root)?;
+    setup_dns(root)?;
 
-    pivot_into(rootfs)?;
+    pivot_into(root)?;
 
     // A fresh /proc that only lists processes in the new PID namespace, so `ps` works.
     mount(
@@ -148,6 +229,28 @@ fn setup_container(rootfs: &Path, cgroup_procs: &Path) -> io::Result<()> {
     .map_err(|e| context(e.into(), "mount /proc"))?;
 
     Ok(())
+}
+
+/// Mounts an overlay filesystem at `overlay.merged`: the image as the read-only lower
+/// layer with this run's writable layer on top. Reads fall through to the image; the
+/// first write to any file copies it up into `upper`, leaving the image untouched.
+fn mount_overlay(overlay: &Overlay) -> io::Result<()> {
+    // overlayfs takes its layers as a comma-separated options string. Our paths contain
+    // no commas or colons (the characters overlayfs treats specially), so no escaping.
+    let options = format!(
+        "lowerdir={},upperdir={},workdir={}",
+        overlay.lower.display(),
+        overlay.upper.display(),
+        overlay.work.display(),
+    );
+    mount(
+        Some("overlay"),
+        &overlay.merged,
+        Some("overlay"),
+        MsFlags::empty(),
+        Some(options.as_str()),
+    )
+    .map_err(|e| context(e.into(), "mount overlay"))
 }
 
 /// Replaces the process's root filesystem with `rootfs`, then unmounts the old root
