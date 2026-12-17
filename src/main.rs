@@ -1,7 +1,7 @@
 //! A barebones container runtime.
 //!
 //! Usage (on Linux, as root):
-//!     docker-from-scratch run <rootfs> <command> [args...]
+//!     rustainer run <rootfs> <command> [args...]
 //!
 //! What it does:
 //!   1. Creates a cgroup that limits memory, CPU and the number of processes.
@@ -179,10 +179,10 @@ fn setup_dev(rootfs: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Creates /sys/fs/cgroup/docker-from-scratch-<pid> and writes the limits into it.
+/// Creates /sys/fs/cgroup/rustainer-<pid> and writes the limits into it.
 fn create_cgroup() -> io::Result<PathBuf> {
     let cgroup = PathBuf::from(format!(
-        "/sys/fs/cgroup/docker-from-scratch-{}",
+        "/sys/fs/cgroup/rustainer-{}",
         process::id()
     ));
     fs::create_dir(&cgroup).map_err(|e| context(e, "create cgroup"))?;

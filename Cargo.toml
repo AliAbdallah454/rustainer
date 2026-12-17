@@ -1,5 +1,5 @@
 [package]
-name = "docker-from-scratch"
+name = "rustainer"
 version = "0.1.0"
 edition = "2024"
 
