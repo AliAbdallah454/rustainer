@@ -68,7 +68,7 @@ Then in VS Code, open the command palette (Cmd+Shift+P) and run **rust-analyzer:
 The Mac folder is read-only inside the VM, so build output goes to `~/target`.
 
 ```bash
-cd /Users/<your-mac-username>/path/to/docker-from-scratch
+cd /Users/<your-mac-username>/path/to/rustainer
 CARGO_TARGET_DIR=~/target cargo build
 sudo ~/target/debug/rustainer run ~/alpine-rootfs /bin/sh
 ```
