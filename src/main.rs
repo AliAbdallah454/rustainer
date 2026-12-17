@@ -6,7 +6,7 @@
 //! What it does:
 //!   1. Creates a cgroup that limits memory, CPU and the number of processes.
 //!   2. Starts <command> in new PID, mount, UTS (hostname) and IPC namespaces.
-//!   3. Moves it into the cgroup, chroots into <rootfs> and mounts a fresh /proc.
+//!   3. Moves it into the cgroup, pivot_roots into <rootfs> and mounts a fresh /proc.
 //!   4. Waits for it to exit, then deletes the cgroup.
 
 use std::env;
@@ -18,10 +18,10 @@ use std::process::{self, Command};
 use std::thread;
 use std::time::Duration;
 
-use nix::mount::{MsFlags, mount};
+use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::sched::{CloneFlags, unshare};
 use nix::sys::signal::{SigHandler, Signal, signal};
-use nix::unistd::{Uid, chdir, chroot, sethostname};
+use nix::unistd::{Uid, chdir, pivot_root, sethostname};
 
 // Limits for every container. Each value is written to the cgroup file named next to it.
 const MEMORY_MAX: &str = "100M"; // memory.max: killed (exit 137) if it uses more
@@ -120,12 +120,22 @@ fn setup_container(rootfs: &Path, cgroup_procs: &Path) -> io::Result<()> {
     )
     .map_err(|e| context(e.into(), "make mounts private"))?;
 
-    setup_dev(rootfs)?;
+    // pivot_root requires the new root to be a mount point, so bind-mount it onto itself.
+    mount(
+        Some(rootfs),
+        rootfs,
+        None::<&str>,
+        MsFlags::MS_BIND | MsFlags::MS_REC,
+        None::<&str>,
+    )
+    .map_err(|e| context(e.into(), "bind rootfs onto itself"))?;
 
-    // chroot is the simplest way to change "/". It can be escaped by a root process;
-    // real runtimes use pivot_root instead.
-    chroot(rootfs).map_err(|e| context(e.into(), "chroot"))?;
-    chdir("/").map_err(|e| context(e.into(), "chdir"))?;
+    // These add mounts underneath the new root, so they must happen before pivot_root
+    // (and while the host's own paths are still reachable).
+    setup_dev(rootfs)?;
+    setup_dns(rootfs)?;
+
+    pivot_into(rootfs)?;
 
     // A fresh /proc that only lists processes in the new PID namespace, so `ps` works.
     mount(
@@ -137,6 +147,25 @@ fn setup_container(rootfs: &Path, cgroup_procs: &Path) -> io::Result<()> {
     )
     .map_err(|e| context(e.into(), "mount /proc"))?;
 
+    Ok(())
+}
+
+/// Replaces the process's root filesystem with `rootfs`, then unmounts the old root
+/// completely. Unlike chroot, which only repoints "/", this leaves no mount path from
+/// the container back to the host, so a process can't climb out with `chdir("..")`.
+fn pivot_into(rootfs: &Path) -> io::Result<()> {
+    // pivot_root needs a place inside the new root to park the old root.
+    let old_root = rootfs.join(".oldroot");
+    fs::create_dir_all(&old_root).map_err(|e| context(e, "create .oldroot"))?;
+
+    // After this, "/" is the new root and the old root is reachable at /.oldroot.
+    pivot_root(rootfs, &old_root).map_err(|e| context(e.into(), "pivot_root"))?;
+    chdir("/").map_err(|e| context(e.into(), "chdir"))?;
+
+    // Detach the old root so nothing in the container can reach the host filesystem.
+    // MNT_DETACH unmounts it lazily, once it is no longer in use.
+    umount2("/.oldroot", MntFlags::MNT_DETACH).map_err(|e| context(e.into(), "umount old root"))?;
+    fs::remove_dir("/.oldroot").map_err(|e| context(e, "remove .oldroot"))?;
     Ok(())
 }
 
@@ -177,6 +206,53 @@ fn setup_dev(rootfs: &Path) -> io::Result<()> {
         std::os::unix::fs::symlink(target, dev.join(link))?;
     }
     Ok(())
+}
+
+/// Gives the container the host's DNS servers by bind-mounting the host's resolv.conf
+/// over the rootfs's /etc/resolv.conf, like Docker does. Without it, programs in the
+/// container have no DNS server to ask.
+fn setup_dns(rootfs: &Path) -> io::Result<()> {
+    // On hosts running systemd-resolved, /etc/resolv.conf only points at a local stub
+    // (127.0.0.53); this file lists the real upstream servers. A container with its own
+    // network namespace couldn't reach the stub, so prefer the real servers.
+    let host_file = ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"]
+        .into_iter()
+        .map(Path::new)
+        .find(|path| path.exists());
+    let Some(host_file) = host_file else {
+        return Ok(()); // the host has no DNS config either
+    };
+
+    // A bind mount needs an existing file to cover. Create an empty one if the rootfs has
+    // none (Alpine's minirootfs doesn't), without touching one that's already there.
+    let target = rootfs.join("etc/resolv.conf");
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&target)
+        .map_err(|e| context(e, "create /etc/resolv.conf"))?;
+
+    // the first mount inherits the read/write of the original file
+    mount(
+        Some(host_file),
+        &target,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .map_err(|e| context(e.into(), "bind /etc/resolv.conf"))?;
+
+    // The bind mount shares the host's file itself, so make it read-only: otherwise root
+    // in the container could rewrite the host's DNS config. A bind mount can only be made
+    // read-only by remounting it after it's created.
+    mount(
+        None::<&str>,
+        &target,
+        None::<&str>,
+        MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
+        None::<&str>,
+    )
+    .map_err(|e| context(e.into(), "make /etc/resolv.conf read-only"))
 }
 
 /// Creates /sys/fs/cgroup/rustainer-<pid> and writes the limits into it.
